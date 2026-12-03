@@ -74,6 +74,37 @@ export interface Config {
   fetchFn?: typeof fetch;
 }
 
+/** RowError explains why one row was rejected. */
+export interface RowError {
+  /** Zero-based index in the array passed to insert/bulkInsert. */
+  row: number;
+  field?: string;
+  /** SCHEMA_INVALID, DUPLICATE_KEY, DOCUMENT_TOO_LARGE, ... */
+  code: string;
+  message: string;
+}
+
+/**
+ * BulkInsertError is thrown when table-srv could not store every row.
+ * Rows not listed in failed were stored (inserted > 0 means a partial success).
+ */
+export class BulkInsertError extends Error {
+  constructor(
+    public total: number,
+    public inserted: number,
+    public failedRows: number,
+    public failed: RowError[]
+  ) {
+    let msg = `${inserted} of ${total} row(s) inserted; ${failedRows} row(s) failed`;
+    if (failed.length > 0) {
+      const f = failed[0];
+      msg += ` (first: row ${f.row} [${f.field ?? ""}] ${f.code}: ${f.message})`;
+    }
+    super(msg);
+    this.name = "BulkInsertError";
+  }
+}
+
 /**
  * CnipsTableAccessor is a concrete implementation of TableAccessor for cnips.
  * Mirrors the Go CnipsTableAccessor[T any] struct.
@@ -215,6 +246,27 @@ export class CnipsTableAccessor<T> implements TableAccessor<T> {
     }
   }
 
+  private async handleInsertResponse(resp: Response): Promise<void> {
+    const bodyText = await resp.clone().text();
+
+    // Best effort. An older table-srv sends a bare array or an empty body, so a parse error
+    // just falls through to the status-code check below.
+    let data: any;
+    try {
+      data = JSON.parse(bodyText)?.data;
+    } catch {}
+    if (Array.isArray(data?.failed) && data.failed.length > 0) {
+      throw new BulkInsertError(
+        data.total ?? 0,
+        data.inserted ?? 0,
+        data.failedRows ?? 0,
+        data.failed
+      );
+    }
+
+    await this.handleResponse(resp, 201, 200); // let the existing status handling run
+  }
+
   /**
    * Inserts a new record into the specified table.
    * The data is wrapped in an array as the server expects an array.
@@ -231,7 +283,7 @@ export class CnipsTableAccessor<T> implements TableAccessor<T> {
 
     const requestURL = this.buildURL(tableId);
     const resp = await this.doRequest("POST", requestURL, [data], options);
-    await this.handleResponse(resp, 201, 200);
+    await this.handleInsertResponse(resp);
   }
 
   /**
@@ -249,7 +301,7 @@ export class CnipsTableAccessor<T> implements TableAccessor<T> {
 
     const requestURL = this.buildURL(tableId);
     const resp = await this.doRequest("POST", requestURL, data, options);
-    await this.handleResponse(resp, 201, 200);
+    await this.handleInsertResponse(resp);
   }
 
   /**
